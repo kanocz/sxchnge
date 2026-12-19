@@ -1,7 +1,9 @@
 # sxchnge
-Easy exchange struct and plain data via TCP between golang and C
+Easy exchange struct and plain data via TCP or UDP between golang and C
 
 This branch speaks protocol 2.0, described in [PROTOCOL.md](PROTOCOL.md). It does not talk to protocol 1.1 (branch `master`, tags v1.x): update both ends of a connection together.
+
+Over TCP the two sides keep a connection. Over UDP every message is one encrypted datagram, without a connection: see [UDP](#udp).
 
 The handshake on connect compares the protocol version, `MaxSize` and the list of datatypes. With a key it also proves that both sides have the same key, and every message is encrypted and authenticated with AES-256-GCM.
 
@@ -82,7 +84,7 @@ Build options:
 
 | Command | Result |
 | --- | --- |
-| `make -C c` | no encryption, no OpenSSL; `SXConnect`, `SXListen` and `SXAccpet` return `-7` when `AESKey` is set |
+| `make -C c` | no encryption, no OpenSSL; `SXConnect`, `SXListen` and `SXAccpet` return `-7` when `AESKey` is set, `SXUDPOpen` always |
 | `make -C c ENCRYPTION=1` | AES support, needs the OpenSSL headers and `-lcrypto` at link time |
 
 `make` does not notice a changed `ENCRYPTION`: add `-B` when switching. `struct SXConnection` is the same in both builds, so the define is needed only for `sxchnge.c`, not for the code that includes `sxchnge.h`.
@@ -160,13 +162,198 @@ C:
 - `SXInit` always returns 0.
 - With `AESKey` set, a socket without cipher state (closed with `SXClose`, or not returned by `SXConnect` or `SXAccpet`) gets `-5` from `SXWriteMsg` and `-2` from `SXProcessMsg`. Before, the data passed unencrypted.
 
+## UDP
+
+The UDP mode sends one typed message per datagram. It costs 34 bytes on top of the data and needs no handshake: the first packet carries a message. Every packet is encrypted and authenticated with AES-256-GCM, so `AESKey` is required, with the same format as for TCP. A packet older than `Window` seconds is dropped.
+
+The library does not retransmit, acknowledge, order or split messages. Packet layout, key derivation and the checks of the receiver are in [PROTOCOL.md](PROTOCOL.md#udp), together with the list of what the mode does not protect against.
+
+Go and C talk to each other. In C the mode needs OpenSSL libcrypto: the socket variant works only in a `libsxchnge.a` built with `make -C c ENCRYPTION=1` (otherwise `SXUDPOpen` returns `-7`), and the generated functions include the OpenSSL headers.
+
+### Rules for UDP programs
+
+The library enforces only the byte order, and the padding in Go.
+
+- **Type ids by direction.** A link uses ids 0 to 32767 for one direction and 32768 to 65535 for the other, and a node has handlers only for the half it receives. A type that a side only sends has no handler there: a nil callback in Go, a NULL `Callback` in the C socket variant, a `TX`, `TXA` or `TX0` kind in the generated variant. A packet of such a type that arrives anyway is checked for its size and then dropped with the no-handler error (`ErrUDPNoHandler`, `-7`). A packet that somebody sends back to its sender ends there.
+- **No padding.** A struct sent as a message has no padding between its fields or at its end. Order the fields from the largest to the smallest and fill the end with an explicit field. `struct { uint64_t a; uint16_t b; }` is 16 bytes in memory, 6 of them padding, and is not accepted as it is: add `uint8_t pad[6]`, or use fields of 2 bytes and less for a 10-byte message. The same definition then has the same layout in C and Go, and every field is aligned.
+- **Little-endian hosts only.** `sxudp.h` stops the build with `#error` on a big-endian host; `Handle` and `HandleSlice` return an error there.
+- **Clocks.** The clocks of both sides differ by less than the window. A clock that is further off loses every packet with the time error (`ErrUDPTime`, `-3`).
+- **Repeats.** Inside the window a packet can arrive any number of times and in any order. Messages tolerate that, or carry their own version number.
+
+`Size` · `Max` + 34 is at most 65507 bytes, the largest UDP payload over IPv4. On a link with an MTU of 1500 bytes a message fits in one IP packet with up to 1438 bytes of data over IPv4 and 1418 over IPv6; a larger datagram goes out in IP fragments.
+
+### UDP in Go
+
+```go
+u := &sxchange.UDP{AESKey: key, Window: 3 * time.Second, OnError: onError}
+
+ack, err := sxchange.Handle[cfgAck](u, 32769, nil)  // a type this side only sends
+_, err = sxchange.Handle(u, 1, func(m *cfgSet, from netip.AddrPort, u *sxchange.UDP) { ... })
+_, err = sxchange.HandleSlice(u, 2, 100, func(s []sample, from netip.AddrPort, u *sxchange.UDP) { ... })
+
+err = u.SetHost("ctl", "10.0.0.2:3458")
+err = u.Listen(":3457")                // binds, starts the read loop and returns
+err = ack.Send("ctl", &cfgAck{ID: 1})  // or ack.SendTo(from, ...)
+err = u.Close()
+```
+
+- `Window` is whole seconds, from 1 to 2^31-1. `Listen` returns an error for any other value, for an empty or invalid `AESKey` and for an invalid table.
+- `Handle[T]` adds a type with `Size` the size of `T`, `Max` 1 and `Fixed` true; `HandleSlice[T]` one with `Size` the size of `T`, `Max` `max` and `Fixed` false, `max` from 1 to 65507. Call them before `Listen`. `T` may hold only `int8` to `int64`, `uint8` to `uint64`, `float32`, `float64`, and arrays and structs of these, without padding; anything else, a `T` of size 0, an id registered twice and a call after `Listen` return an error. A nil callback defines a type that is only sent.
+- The returned `*UDPMsg[T]` and `*UDPSlice[T]` send with `Send(host, v)` and `SendTo(addr, v)`. A `HandleSlice` callback gets an empty slice for a message with zero elements.
+- Without the typed functions, fill `Types` (`map[uint16]UDPType` with `Size`, `Max`, `Fixed` and a `Callback` of type `UDPCB`) and call `u.Send(host, msgType, data)` or `u.SendTo(addr, msgType, data)`. `Listen` copies `Types`: later changes to the map have no effect.
+- One socket sends and receives. A program that only sends listens on port 0; `LocalAddr()` returns the bound address.
+- `SetHost(id, addr)` resolves `addr` at once and adds or replaces the host; `RemoveHost(id)` forgets it. Both work at any time, also while `Send` runs. A packet from an address that is not a host is delivered like any other: the key decides.
+- `Send` and `SendTo` can be called from several goroutines. They return an error before `Listen`, for an unknown host, for a type that is not in the table, and `ErrUDPSize` for data that does not fit the type.
+- Callbacks run one at a time in the read loop. `data`, `*m` and the slice point into the receive buffer and are valid until the callback returns; copy whatever is needed later. A callback may answer with `Send` or `SendTo`. Do not call `Close` from a callback or from `OnError`: `Close` waits for the read loop, and both run in it.
+- `OnError(err, from)` is optional. It gets every dropped packet with one of the error variables below, socket errors with a zero `from`, and a panic in a callback with its stack trace; the read loop then goes on with the next datagram. Without `OnError` a panic in a callback is recovered and discarded, stack trace included.
+
+| Error | Dropped because |
+| --- | --- |
+| `ErrUDPShort` | shorter than 34 bytes |
+| `ErrUDPTable` | table tag of another table |
+| `ErrUDPTime` | time outside `Window` |
+| `ErrUDPAuth` | the GCM tag does not verify |
+| `ErrUDPType` | the type id is not in the table |
+| `ErrUDPSize` | the length does not fit the type, or the datagram is longer than the largest packet of the table |
+| `ErrUDPNoHandler` | the type has no callback on this side |
+
+`Send`, `SendTo` and the receive path allocate nothing per packet; `go/udp_alloc_test.go` checks it.
+
+Full program: [go/example/udp](go/example/udp), run as `udp-example node <key>` and `udp-example ctl <key>`.
+
+### UDP in C: generated functions
+
+`c/sxudp.h` and `c/sxudp_gen.h` work without sockets and without `libsxchnge.a`. The program receives and sends the datagrams itself and links with `-lcrypto`. `sx_udp_seal`, `sx_udp_open` and the generated functions make no allocation of their own, no system call and read no clock; only `sx_udp_init` allocates. What OpenSSL allocates inside them is in [OpenSSL allocations and the error queue](#openssl-allocations-and-the-error-queue).
+
+The program lists its types once, declares the handlers of the received types and includes the generator:
+
+```c
+struct cfg_set { uint64_t id; double value; };
+struct sample { uint32_t seq; uint16_t port; uint16_t flags; };
+struct cfg_ack { uint64_t id; };
+
+static void sx_on_cfg_set(const struct cfg_set *m, void *ctx);
+static void sx_on_samples(const struct sample *m, size_t count, void *ctx);
+
+#define SX_UDP_TYPES(RX, TX, RXA, TXA, RX0, TX0) \
+  RX(1, cfg_set, struct cfg_set)                 \
+  RXA(2, samples, struct sample, 100)            \
+  TX(32769, cfg_ack, struct cfg_ack)
+#include "sxudp_gen.h"
+
+struct sx_udp u;
+int rc = sx_udp_init(&u, hexkey, 3, sx_udp_types, SX_UDP_NTYPES); // window 3 s
+
+_Alignas(8) uint8_t buf[SX_UDP_LARGEST_PACKET + 1];
+ssize_t len = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+uint32_t now = (uint32_t)time(NULL);
+rc = sx_udp_parse(&u, now, buf, (size_t)len, &ctx); // calls sx_on_cfg_set or sx_on_samples
+
+_Alignas(8) uint8_t out[SX_UDP_OVERHEAD + sizeof(struct cfg_ack)];
+int n = sx_udp_pack_cfg_ack(&u, now, &ack, out);   // packet length or a negative code
+sx_udp_free(&u);
+```
+
+| Kind | Message | Handler the program writes | Function the header makes |
+| --- | --- | --- | --- |
+| `RX(id, name, T)` | one `T` | `void sx_on_<name>(const T *m, void *ctx)` | |
+| `RXA(id, name, T, max)` | 0 to `max` of `T` | `void sx_on_<name>(const T *m, size_t count, void *ctx)` | |
+| `RX0(id, name)` | no data | `void sx_on_<name>(void *ctx)` | |
+| `TX(id, name, T)` | one `T` | | `int sx_udp_pack_<name>(struct sx_udp *u, uint32_t now, const T *m, uint8_t *out)` |
+| `TXA(id, name, T, max)` | 0 to `max` of `T` | | `int sx_udp_pack_<name>(struct sx_udp *u, uint32_t now, const T *m, size_t count, uint8_t *out)` |
+| `TX0(id, name)` | no data | | `int sx_udp_pack_<name>(struct sx_udp *u, uint32_t now, uint8_t *out)` |
+
+- A name may be used once among the received kinds and once among the sent kinds, so `RX(1, x, T)` and `TX(2, x, T)` can both use `x`; the handler is `sx_on_x` and the function `sx_udp_pack_x`.
+- The header also makes the table `sx_udp_types` with `SX_UDP_NTYPES` entries for `sx_udp_init`, and `sx_udp_parse`. One list per translation unit.
+- `sx_udp_init(u, hexkey, window, types, ntypes)` takes the key as 32, 48 or 64 hex digits and the window in seconds, from 1 to 2^31-1. It returns 0 or a negative code. `sx_udp_free` is safe after a failed init.
+- `now` is the unix time in seconds; the caller reads the clock, for a received datagram after it has arrived.
+- `sx_udp_parse` decrypts in place and calls the handler with a pointer into the buffer, valid until the buffer is reused. `ctx` goes to the handler untouched; put the address of the sender there if the handler needs it.
+- The buffer given to `sx_udp_parse` is aligned to 8 bytes (an `assert` checks it). The data starts at offset 16, so every field of the structs is aligned. The `out` buffer of a pack function can be unaligned when the message is copied from elsewhere. A message built in place through a `T *` at `out + 16` needs `out` aligned to 8 bytes; the pack function then does not copy it.
+- `SX_UDP_LARGEST_PACKET` is the largest packet of the list: 34 bytes plus the largest message. `sx_udp_parse` returns `-6` for a longer datagram before step 1, without the AES-GCM pass. The receive buffer has one byte more: a longer datagram arrives cut to the buffer, fills it and gets `-6` the same way instead of being decrypted.
+- A `struct sx_udp` is used by one thread at a time. A program with several threads calls `sx_udp_init` once per thread, and each call draws its own random counter. Do not copy an initialized `struct sx_udp` and do not send from both processes after a `fork()`: the copies send the same counter values, so two packets can get the same time and counter under one key. That repeated GCM nonce lets somebody who sees both packets forge messages for every user of the key.
+- The generator stops the build when a struct is aligned to more than 8 bytes or a message does not fit in 65507 bytes. It cannot see padding: the examples put their structs between `#pragma GCC diagnostic push`, `#pragma GCC diagnostic warning "-Wpadded"` and `#pragma GCC diagnostic pop`, and gcc and clang then warn about every padding byte.
+- Compile with `-fno-strict-aliasing` (gcc and clang), as [c/example/udp/Makefile](c/example/udp/Makefile) does. The handlers get a `const T *` into a byte buffer, and ISO C aliasing rules do not cover reading a declared byte buffer through a struct pointer.
+- A program that keeps its own table calls the core directly: `sx_udp_seal` writes a packet, `sx_udp_open` does steps 1 to 4 of the receiver, returns `-6` for a datagram above 65507 bytes after step 3, and leaves the type table to the caller.
+
+Codes of `sx_udp_init`, `sx_udp_parse` and the pack functions, from `sxudp.h`:
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| -1 | `SX_UDP_ESHORT` | shorter than 34 bytes |
+| -2 | `SX_UDP_ETABLE` | table tag of another table |
+| -3 | `SX_UDP_ETIME` | time outside the window |
+| -4 | `SX_UDP_EAUTH` | the GCM tag does not verify |
+| -5 | `SX_UDP_ETYPE` | type id not in the table |
+| -6 | `SX_UDP_ESIZE` | length does not fit the type; from a pack function, `count` above `max` |
+| -7 | `SX_UDP_ENOHANDLER` | a type this side only sends |
+| -8 | `SX_UDP_EKEY` | key not 32, 48 or 64 hex digits |
+| -9 | `SX_UDP_ECONFIG` | window outside 1 to 2^31-1, an invalid entry or two entries with one id |
+| -10 | `SX_UDP_ECRYPTO` | OpenSSL failed, out of memory included |
+
+Full program: [c/example/udp/udp-node.c](c/example/udp/udp-node.c).
+
+### UDP in C: socket variant
+
+`SXUDPOpen`, `SXUDPWriteMsg`, `SXUDPProcessMsg` and `SXUDPClose` in `sxchnge.h` add a socket and a table with callbacks to the core. This variant reads the clock with `time()` itself: in `SXUDPWriteMsg` before the packet is built, in `SXUDPProcessMsg` after the datagram has arrived.
+
+```c
+static const struct SXUDPType types[] = {
+    {1, sizeof(struct cfg_set), 1, 1, NULL},   // only sent
+    {2, sizeof(struct sample), 100, 0, NULL},  // only sent
+    {32769, sizeof(struct cfg_ack), 1, 1, cfgAckHandler},
+};
+struct SXUDP u = {.Types = types, .NTypes = 3, .AESKey = key, .Window = 3,
+                  .ReadTimeout = {.tv_sec = 1}};
+
+SXUDPOpen("127.0.0.1", 3458, "127.0.0.1", 3457, &u); // local address, then the peer
+SXUDPWriteMsg(&u, 1, &cfg, sizeof(cfg));
+SXUDPProcessMsg(&u);                                 // waits for one datagram, calls its callback
+SXUDPClose(&u);
+```
+
+- One peer per `struct SXUDP`. The socket is connected to the first address of `host`, so the kernel drops datagrams from other addresses. `localIP` `NULL` binds any address of the family of `host`, `localPort` 0 any port.
+- The callback `void cb(void *data, size_t size, struct SXUDP *u)` gets `data` aligned to 8 bytes in the receive buffer, valid until the next `SXUDPProcessMsg`; `NULL` when `size` is 0. Programs cast `data` to their struct, so the `-fno-strict-aliasing` note above applies here too.
+- One writer and one reader per `struct SXUDP`: one thread may call `SXUDPWriteMsg` while another calls `SXUDPProcessMsg`. The send buffer and the receive buffer are allocated once in `SXUDPOpen`, so two writers or two readers need a lock in the calling code. A callback that answers with `SXUDPWriteMsg` counts as the writer. Two writers without a lock can send the same counter value twice.
+- `Types` stays valid and unchanged until `SXUDPClose`.
+- Call `SXUDPOpen` once per sender. A copy of an open `struct SXUDP` shares the counter of the original, so the copy and the original used from two threads are two writers without a lock. The two processes after a `fork()` each hold the same counter value and send the same values. Either way two packets can get the same time and counter under one key, which breaks GCM for every user of that key.
+- A negative result of `SXUDPWriteMsg` or `SXUDPProcessMsg` leaves the socket usable, unlike the TCP functions.
+- On Linux, after a datagram to a port that nobody has open, the next call fails once with `errno` `ECONNREFUSED`: `SXUDPProcessMsg` returns `-12`, `SXUDPWriteMsg` `-5`, and the message of that `SXUDPWriteMsg` call was not sent. The kernel reports the ICMP "port unreachable" on the connected socket. The call after that works; keep calling.
+- The socket is non-blocking and has close-on-exec set; the library waits in `poll`.
+
+| Function | Codes |
+| --- | --- |
+| `SXUDPOpen` | `0`; `-1` socket or socket options, `-2` host not resolved, `-3` `localIP` not resolved or bind failed, `-4` connect failed, `-7` library built without `ENCRYPTION=1` or for a big-endian host, `-8` invalid `AESKey`, `-9` `Window` 0 or above 2^31-1 or an invalid table, `-10` out of memory or OpenSSL failure |
+| `SXUDPWriteMsg` | `0`; `-1` type not in `Types`, `-2` `msgLen` does not fit the type, `-5` send failed (`errno` tells why) or `u` not open, `-10` OpenSSL failure |
+| `SXUDPProcessMsg` | `0` after the callback ran; `-1` to `-7` as in the table of `sxudp.h` above (`-6` also for a datagram longer than the largest packet of `Types`, dropped before decryption), `-11` nothing arrived within `ReadTimeout`, `-12` socket error (`errno` tells why) or `u` not open |
+| `SXUDPClose` | the result of `close()`: `0`, or `-1` with `errno`; `0` when no socket is open |
+
+A zero `ReadTimeout` waits without a limit. `SXUDPClose` is safe after a failed `SXUDPOpen` and sets `socket` to `-1`.
+
+Full programs: [c/example/udp](c/example/udp). Build the library with `make -C c ENCRYPTION=1`, then `make -C c/example/udp`; `udp-ctl <key>` sends to `udp-node <key>` on 127.0.0.1.
+
+### OpenSSL allocations and the error queue
+
+Per packet the library makes only EVP calls on contexts created at setup. Whether OpenSSL allocates in those calls depends on its version:
+
+| OpenSSL | Valid packet | Rejected packet |
+| --- | --- | --- |
+| 3.0.22 (Debian 12) | 0 allocations | 0 allocations, nothing in the error queue |
+| 4.1 (macOS) | 0 allocations | 2 allocations, the error "bad decrypt" in the error queue of the thread |
+
+The library does not clear the error queue. A program that reads the OpenSSL error queue itself clears it, for example with `ERR_clear_error()` before its own OpenSSL calls.
+
+`make -C c evp-alloc-check` builds and runs `c/evp-alloc-check`, which measures both counts for the installed OpenSSL: 2,000,000 rounds of seal and open of 66 bytes, every fourth with a changed tag. It prints the OpenSSL version, the allocations for valid and for rejected packets and the time per round. The exit status is 0 when both counts are 0, 1 when valid packets allocate or the check itself fails, and 2 when only rejected packets allocate; `make` then reports `Error 2`, which is the result with OpenSSL 4.1. Run it after every OpenSSL upgrade on the production hosts.
+
 ## Tests
 
 ```sh
 go test -race ./go/              # Go library
+go test ./go/                    # also the allocation tests of the UDP mode, which do not run under -race
 GOOS=linux GOARCH=386 go vet ./go/   # the Go library compiles for a 32-bit platform
 make -B -C c test                # C library without encryption
-make -B -C c ENCRYPTION=1 test   # C library with encryption
-make -B -C c SAN=address,undefined test   # the same tests under sanitizers; SAN=thread for TSan
-./interop-test.sh                # C and Go examples against each other, plain and encrypted; needs port 3456
+make -B -C c ENCRYPTION=1 test   # C library with encryption, UDP mode included (test-udp.c, test-udp-gen.c)
+make -B -C c SAN=address,undefined test   # the same tests under sanitizers; SAN=thread for TSan; add ENCRYPTION=1 for UDP
+./interop-test.sh                # C and Go examples against each other: TCP plain and encrypted, UDP; needs ports 3456 to 3458
 ```
+
+`make -B -C c ENCRYPTION=1 test` fails when OpenSSL allocates for a valid UDP packet, and with OpenSSL before 4 also for a rejected one. With OpenSSL 4 and later it prints the allocations for 25000 rejected packets instead.

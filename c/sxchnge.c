@@ -27,6 +27,14 @@
 #include <openssl/rand.h>
 #endif
 
+// UDP needs encryption and a little-endian host, the condition of the #error
+// in sxudp.h. Otherwise SXUDPOpen returns -7.
+#if defined(SX_ENCRYPTION) && defined(__BYTE_ORDER__) &&                     \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define UDP_ENABLED
+#include "sxudp.h"
+#endif
+
 #define LISTEN_BACKLOG 1024
 
 // The wire format is described in PROTOCOL.md. Offsets in the hello packet:
@@ -800,3 +808,216 @@ int SXProcessMsg(struct SXConnection *conn, int sock) {
   free(buf);
   return rc;
 }
+
+#ifdef UDP_ENABLED
+
+// UDP, built on the core in sxudp.h. The core encrypts with one context and
+// decrypts with another, so one writer and one reader can share it.
+struct udpState {
+  struct sx_udp core;
+  size_t size;               // of each buffer: the largest packet + 1
+  _Alignas(8) uint8_t buf[]; // the receive buffer, then the send buffer
+};
+
+// ponytail: linear scan of Types; a sorted table and bsearch when a program
+// has hundreds of types.
+static const struct SXUDPType *udpType(const struct SXUDP *u, uint16_t id) {
+  for (size_t i = 0; i < u->NTypes; i++)
+    if (u->Types[i].ID == id)
+      return &u->Types[i];
+  return NULL;
+}
+
+static int udpFits(const struct SXUDPType *t, size_t n) {
+  struct sx_udp_type c = {t->ID, t->Size, t->Max, t->Fixed};
+  return sx_udp_fits(&c, n);
+}
+
+// Resolves name:port for UDP, NULL if it fails; free with freeaddrinfo.
+static struct addrinfo *udpResolve(const char *name, uint16_t port, int family,
+                                   int flags) {
+  char service[6];
+  snprintf(service, sizeof(service), "%u", (unsigned)port);
+  struct addrinfo hints = {
+      .ai_family = family, .ai_socktype = SOCK_DGRAM, .ai_flags = flags};
+  struct addrinfo *res = NULL;
+  return 0 == getaddrinfo(name, service, &hints, &res) ? res : NULL;
+}
+
+// The socket of SXUDPOpen, or its code from -1 to -4.
+static int udpSocket(const char *localIP, uint16_t localPort,
+                     const char *host, uint16_t port) {
+  struct addrinfo *peer = udpResolve(host, port, AF_UNSPEC, 0);
+  if (NULL == peer)
+    return -2;
+  // AI_PASSIVE: a NULL localIP is the wildcard address of the family
+  struct addrinfo *local =
+      udpResolve(localIP, localPort, peer->ai_family, AI_PASSIVE);
+  int sock = socket(peer->ai_family, peer->ai_socktype, peer->ai_protocol);
+  int flags = sock < 0 ? -1 : fcntl(sock, F_GETFL, 0);
+  int rc = sock;
+  if (flags < 0 || fcntl(sock, F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0)
+    rc = -1;
+  else if (NULL == local ||
+           bind(sock, local->ai_addr, local->ai_addrlen) < 0)
+    rc = -3;
+  else if (connect(sock, peer->ai_addr, peer->ai_addrlen) < 0)
+    rc = -4;
+  if (rc < 0 && sock >= 0)
+    close(sock);
+  freeaddrinfo(peer);
+  if (NULL != local)
+    freeaddrinfo(local);
+  return rc;
+}
+
+int SXUDPOpen(const char *localIP, uint16_t localPort, const char *host,
+              uint16_t port, struct SXUDP *u) {
+  u->socket = -1;
+  u->priv = NULL;
+  if (u->NTypes > 65536)
+    return -9; // more entries than ids
+
+  // the core takes the table without the callbacks
+  struct sx_udp_type *types = malloc((u->NTypes + 1) * sizeof(*types));
+  if (NULL == types)
+    return -10;
+  uint64_t largest = SX_UDP_OVERHEAD;
+  for (size_t i = 0; i < u->NTypes; i++) {
+    const struct SXUDPType *t = &u->Types[i];
+    types[i] = (struct sx_udp_type){t->ID, t->Size, t->Max, t->Fixed};
+    uint64_t n = (uint64_t)t->Size * t->Max + SX_UDP_OVERHEAD;
+    largest = n > largest ? n : largest;
+  }
+  struct sx_udp core;
+  int rc = sx_udp_init(&core, NULL != u->AESKey ? u->AESKey : "", u->Window,
+                       types, u->NTypes);
+  free(types);
+  if (rc < 0)
+    return rc; // -8, -9 and -10 are the codes of the core
+
+  // the core refused a table with a packet above 65507 bytes
+  size_t size = (size_t)largest + 1;
+  struct udpState *st = malloc(sizeof(*st) + 2 * size);
+  if (NULL == st) {
+    sx_udp_free(&core);
+    return -10;
+  }
+  st->core = core;
+  st->size = size;
+  int sock = udpSocket(localIP, localPort, host, port);
+  if (sock < 0) {
+    sx_udp_free(&st->core);
+    free(st);
+    return sock;
+  }
+  u->socket = sock;
+  u->priv = st;
+  return 0;
+}
+
+int SXUDPWriteMsg(struct SXUDP *u, uint16_t msgType, const void *msg,
+                  uint32_t msgLen) {
+  struct udpState *st = u->priv;
+  if (NULL == st)
+    return -5; // not open
+  const struct SXUDPType *t = udpType(u, msgType);
+  if (NULL == t)
+    return -1;
+  if (!udpFits(t, msgLen))
+    return -2;
+
+  uint8_t *pkt = st->buf + st->size;
+  int len = sx_udp_seal(&st->core, (uint32_t)time(NULL), msgType, msg, msgLen,
+                        pkt);
+  if (len < 0)
+    return -10;
+  // A datagram is sent whole or not at all. A full send buffer empties
+  // without the peer, so the wait has no deadline.
+  for (;;) {
+    if (send(u->socket, pkt, (size_t)len, 0) == len)
+      return 0;
+    if (EINTR == errno)
+      continue;
+    if ((EAGAIN != errno && EWOULDBLOCK != errno) ||
+        waitReady(u->socket, POLLOUT, -1) < 0)
+      return -5;
+  }
+}
+
+int SXUDPProcessMsg(struct SXUDP *u) {
+  struct udpState *st = u->priv;
+  if (NULL == st)
+    return -12; // not open
+  int64_t deadline = deadlineAfter(&u->ReadTimeout);
+  ssize_t n;
+  while ((n = recv(u->socket, st->buf, st->size, 0)) < 0) {
+    if (EINTR == errno)
+      continue;
+    if (EAGAIN != errno && EWOULDBLOCK != errno)
+      return -12;
+    if (waitReady(u->socket, POLLIN, deadline) < 0)
+      return deadline >= 0 && nowMs() >= deadline ? -11 : -12;
+  }
+  uint32_t now = (uint32_t)time(NULL);
+  // It filled the extra byte of the buffer: longer than any packet of the
+  // table, maybe cut. Dropped before decryption.
+  if ((size_t)n == st->size)
+    return SX_UDP_ESIZE;
+
+  uint16_t id;
+  size_t len;
+  int rc = sx_udp_open(&st->core, now, st->buf, (size_t)n, &id, &len);
+  if (rc < 0)
+    return rc;
+  const struct SXUDPType *t = udpType(u, id);
+  if (NULL == t)
+    return SX_UDP_ETYPE;
+  if (!udpFits(t, len))
+    return SX_UDP_ESIZE;
+  if (NULL == t->Callback)
+    return SX_UDP_ENOHANDLER;
+  t->Callback(len > 0 ? st->buf + 16 : NULL, len, u);
+  return 0;
+}
+
+int SXUDPClose(struct SXUDP *u) {
+  struct udpState *st = u->priv;
+  if (NULL != st) {
+    sx_udp_free(&st->core);
+    free(st);
+  }
+  u->priv = NULL;
+  int rc = u->socket >= 0 ? close(u->socket) : 0;
+  u->socket = -1;
+  return rc;
+}
+
+#else // no SX_ENCRYPTION or a big-endian host: UDP needs both
+
+int SXUDPOpen(const char *localIP, uint16_t localPort, const char *host,
+              uint16_t port, struct SXUDP *u) {
+  (void)localIP, (void)localPort, (void)host, (void)port;
+  u->socket = -1;
+  u->priv = NULL;
+  return -7;
+}
+
+int SXUDPWriteMsg(struct SXUDP *u, uint16_t msgType, const void *msg,
+                  uint32_t msgLen) {
+  (void)u, (void)msgType, (void)msg, (void)msgLen;
+  return -5;
+}
+
+int SXUDPProcessMsg(struct SXUDP *u) {
+  (void)u;
+  return -12;
+}
+
+int SXUDPClose(struct SXUDP *u) {
+  u->socket = -1;
+  return 0;
+}
+
+#endif

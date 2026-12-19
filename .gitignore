@@ -17,6 +17,8 @@ go/example/client/client
 go/example/server/server
 c/example/client/client-example
 c/example/server/server-example
+c/example/udp/udp-node
+c/example/udp/udp-ctl
 c/sxchnge.config
 c/sxchnge.creator
 c/sxchnge.creator.user
@@ -27,4 +29,7 @@ c/*.o
 c/example/*/*.o
 c/sxtest
 c/sxtest-addrs
+c/sxtest-udp
+c/sxtest-udp-gen
 c/sxtest*.dSYM/
+c/evp-alloc-check

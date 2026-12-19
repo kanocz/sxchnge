@@ -101,4 +101,77 @@ int SXWriteMsg(struct SXConnection *conn, int sock, uint8_t msgType,
 // key an invalid SizeBytes is reported here, not as -1), -10 out of memory.
 int SXProcessMsg(struct SXConnection *conn, int sock);
 
+// UDP: one typed, encrypted message per datagram, to and from one peer. The
+// wire format is described in PROTOCOL.md (section UDP), the rules for the
+// message structs in README.md. It needs the library compiled with
+// -DSX_ENCRYPTION; without it SXUDPOpen returns -7.
+
+struct SXUDP;
+
+// data points into the receive buffer, aligned to 8 bytes, which the next
+// SXUDPProcessMsg overwrites; NULL when size is 0
+typedef void (*SXUDPCB)(void *data, size_t size, struct SXUDP *u);
+
+// A message is Size bytes per element, up to Max elements, exactly Max with
+// Fixed. Callback NULL: a type this side only sends.
+struct SXUDPType {
+  uint16_t ID;
+  uint32_t Size, Max;
+  uint8_t Fixed;
+  SXUDPCB Callback;
+};
+
+// Threads: one thread may call SXUDPWriteMsg while another calls
+// SXUDPProcessMsg. Two writers or two readers on one SXUDP need a lock in the
+// caller; a callback that answers with SXUDPWriteMsg counts as a writer.
+// Types must stay valid and unchanged until SXUDPClose.
+struct SXUDP {
+  int socket; // -1 after a failed SXUDPOpen and after SXUDPClose
+  const struct SXUDPType *Types;
+  size_t NTypes;
+  const char *AESKey; // 16, 24 or 32 random bytes in hex, as for TCP
+  uint32_t Window;    // seconds the time of a packet may differ, at least 1
+  struct timeval ReadTimeout; // for SXUDPProcessMsg; zero = no limit
+  void *priv;                 // set by SXUDPOpen
+};
+
+// Unlike the TCP functions, a negative result of SXUDPWriteMsg or
+// SXUDPProcessMsg leaves the socket usable.
+
+// Binds localIP (NULL: any address of the family of host) and localPort (0:
+// any port) and connects to the first address of host. Allocates the
+// buffers: nothing is allocated per message. Call it once per sender: a copy
+// of an open SXUDP written from a second thread, or both processes after
+// fork(), can repeat GCM nonces.
+// -1 socket or socket options, -2 host not resolved, -3 localIP not resolved
+// or bind failed, -4 connect failed, -7 library built without SX_ENCRYPTION
+// or for a big-endian host, -8 invalid AESKey, -9 Window 0 or above 2^31-1,
+// or an invalid table, -10 out of memory or OpenSSL failure.
+int SXUDPOpen(const char *localIP, uint16_t localPort, const char *host,
+              uint16_t port, struct SXUDP *u);
+
+// Sends one message. -1 type not defined, -2 msgLen does not fit the type,
+// -5 send failed (errno tells why) or u is not open, -10 OpenSSL failure.
+// -5 with ECONNREFUSED is transient: on Linux an earlier datagram found no
+// socket at the peer. The message of this call was not sent; the next call
+// works.
+int SXUDPWriteMsg(struct SXUDP *u, uint16_t msgType, const void *msg,
+                  uint32_t msgLen);
+
+// Waits for one datagram and calls the callback of its type; 0 when it ran.
+// The datagram was dropped with: -1 shorter than 34 bytes, -2 table tag of
+// another table, -3 time outside Window, -4 not authentic, -5 type not
+// defined, -6 length does not fit the type, or the datagram is longer than
+// the largest packet of Types (dropped before decryption), -7 type without a
+// callback.
+// -11 nothing arrived within ReadTimeout, -12 socket error (errno tells
+// which) or u is not open. -12 with ECONNREFUSED is transient, as for
+// SXUDPWriteMsg.
+int SXUDPProcessMsg(struct SXUDP *u);
+
+// Closes the socket and frees the buffers. Safe after a failed SXUDPOpen.
+// Returns the result of close(): 0, or -1 with errno; 0 when no socket is
+// open.
+int SXUDPClose(struct SXUDP *u);
+
 #endif

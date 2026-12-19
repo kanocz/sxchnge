@@ -161,7 +161,12 @@ func (c *Connection) psk() ([]byte, error) {
 	if c.AESKey == "" {
 		return nil, nil
 	}
-	key, err := hex.DecodeString(c.AESKey)
+	return decodeKey(c.AESKey)
+}
+
+// decodeKey decodes a shared key: 16, 24 or 32 bytes in hex
+func decodeKey(hexKey string) ([]byte, error) {
+	key, err := hex.DecodeString(hexKey)
 	if nil != err {
 		return nil, err
 	}
